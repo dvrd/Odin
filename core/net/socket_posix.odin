@@ -20,8 +20,8 @@ package net
 		Feoramund:       FreeBSD platform code
 */
 
-import "core:c"
-import "core:os"
+// Used on Darwin only, for the fork lock.
+@(require) import "core:os"
 import "core:sys/posix"
 import "core:time"
 
@@ -32,7 +32,7 @@ when ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
 	foreign import libc "system:c"
 	@(private="file")
 	foreign libc {
-		accept4 :: proc(socket: posix.FD, address: ^posix.sockaddr, address_len: ^posix.socklen_t, flags: c.int) -> posix.FD ---
+		accept4 :: proc(socket: posix.FD, address: ^posix.sockaddr, address_len: ^posix.socklen_t, flags: i32) -> posix.FD ---
 	}
 }
 
@@ -90,7 +90,7 @@ _create_socket :: proc(family: Address_Family, protocol: Socket_Protocol) -> (so
 
 	sock: posix.FD
 	when ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
-		sock = posix.socket(c_family, posix.Sock(c.int(c_type) | SOCK_CLOEXEC), c_protocol)
+		sock = posix.socket(c_family, posix.Sock(i32(c_type) | SOCK_CLOEXEC), c_protocol)
 		if sock < 0 {
 			err = _create_socket_error()
 			return
