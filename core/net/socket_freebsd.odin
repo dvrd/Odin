@@ -20,6 +20,7 @@ package net
 		Feoramund:       FreeBSD platform code
 */
 
+import "core:c"
 import "core:sys/freebsd"
 import "core:time"
 
@@ -66,7 +67,7 @@ _create_socket :: proc(family: Address_Family, protocol: Socket_Protocol) -> (so
 	case .UDP: sys_protocol = .UDP; sys_socket_type = .DGRAM
 	}
 
-	new_socket, errno := freebsd.socket(sys_family, sys_socket_type, sys_protocol)
+	new_socket, errno := freebsd.socket(sys_family, freebsd.Socket_Type(c.int(sys_socket_type) | c.int(freebsd.Socket_Type.CLOEXEC)), sys_protocol)
 	if errno != nil {
 		err = _create_socket_error(errno)
 		return
@@ -161,7 +162,7 @@ _peer_endpoint :: proc(sock: Any_Socket) -> (ep: Endpoint, err: Socket_Info_Erro
 _accept_tcp :: proc(sock: TCP_Socket, options := DEFAULT_TCP_OPTIONS) -> (client: TCP_Socket, source: Endpoint, err: Accept_Error) {
 	sockaddr: freebsd.Socket_Address_Storage
 
-	result, errno := freebsd.accept(cast(Fd)sock, &sockaddr)
+	result, errno := freebsd.accept4(cast(Fd)sock, &sockaddr, {.CLOEXEC})
 	if errno != nil {
 		err = _accept_error(errno)
 		return

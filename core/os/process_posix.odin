@@ -6,6 +6,7 @@ import "base:runtime"
 
 import "core:time"
 import "core:strings"
+import "core:sync"
 
 import kq "core:sys/kqueue"
 import    "core:sys/posix"
@@ -146,25 +147,35 @@ _process_fork :: proc(desc: Process_Desc, exe: cstring, cmd: [^]cstring, env: [^
 	READ  :: 0
 	WRITE :: 1
 
+	// Exclusive from creating our own pipe through fork: no other thread is then
+	// between creating a descriptor and marking it close-on-exec (see fork_lock.odin).
+	// The child never unlocks; it execs or exits.
+	sync.rw_mutex_lock(&_fork_lock)
+
 	pipe: [2]posix.FD
 	if posix.pipe(&pipe) != .OK {
 		err = _get_platform_error()
+		sync.rw_mutex_unlock(&_fork_lock)
 		return
 	}
 	defer posix.close(pipe[READ])
 
-	if posix.fcntl(pipe[READ], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
-		posix.close(pipe[WRITE])
+	if posix.fcntl(pipe[READ], .SETFD, i32(posix.FD_CLOEXEC)) == -1 ||
+	   posix.fcntl(pipe[WRITE], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
 		err = _get_platform_error()
-		return
-	}
-	if posix.fcntl(pipe[WRITE], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
+		sync.rw_mutex_unlock(&_fork_lock)
 		posix.close(pipe[WRITE])
-		err = _get_platform_error()
 		return
 	}
 
-	switch pid := posix.fork(); pid {
+	pid := posix.fork()
+	if pid != 0 {
+		fork_errno := posix.errno()
+		sync.rw_mutex_unlock(&_fork_lock)
+		posix.errno(fork_errno)
+	}
+
+	switch pid {
 	case -1:
 		posix.close(pipe[WRITE])
 		err = _get_platform_error()
@@ -178,16 +189,26 @@ _process_fork :: proc(desc: Process_Desc, exe: cstring, cmd: [^]cstring, env: [^
 			posix.exit(126)
 		}
 
-		null := posix.open("/dev/null", {.RDWR})
+		// Close-on-exec so the program does not inherit it beyond the stdio slots below.
+		null := posix.open("/dev/null", {.RDWR, .CLOEXEC})
 		if null == -1 { abort(pipe[WRITE]) }
 
 		stderr := (^File_Impl)(desc.stderr.impl).fd if desc.stderr != nil else null
 		stdout := (^File_Impl)(desc.stdout.impl).fd if desc.stdout != nil else null
 		stdin  := (^File_Impl)(desc.stdin.impl).fd  if desc.stdin  != nil else null
 
-		if posix.dup2(stderr, posix.STDERR_FILENO) == -1 { abort(pipe[WRITE]) }
-		if posix.dup2(stdout, posix.STDOUT_FILENO) == -1 { abort(pipe[WRITE]) }
-		if posix.dup2(stdin,  posix.STDIN_FILENO ) == -1 { abort(pipe[WRITE]) }
+		// dup2 clears close-on-exec on the target, except when source and target are
+		// the same descriptor (e.g. /dev/null landed on a closed stdio slot).
+		redirect :: proc(src, dst: posix.FD) -> bool {
+			if src == dst {
+				return posix.fcntl(dst, .SETFD, i32(0)) != -1
+			}
+			return posix.dup2(src, dst) != -1
+		}
+
+		if !redirect(stderr, posix.STDERR_FILENO) { abort(pipe[WRITE]) }
+		if !redirect(stdout, posix.STDOUT_FILENO) { abort(pipe[WRITE]) }
+		if !redirect(stdin,  posix.STDIN_FILENO ) { abort(pipe[WRITE]) }
 
 		if cwd != nil {
 			if posix.chdir(cwd) != .OK { abort(pipe[WRITE]) }

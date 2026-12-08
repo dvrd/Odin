@@ -7,22 +7,22 @@ import "core:strings"
 
 _pipe :: proc() -> (r, w: ^File, err: Error) {
 	fds: [2]posix.FD
+	// pipe() cannot set close-on-exec itself; keep process_start out of the gap.
+	fork_lock_shared()
 	if posix.pipe(&fds) != .OK {
 		err = _get_platform_error()
+		fork_unlock_shared()
 		return
 	}
-	if posix.fcntl(fds[0], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
+	if posix.fcntl(fds[0], .SETFD, i32(posix.FD_CLOEXEC)) == -1 ||
+	   posix.fcntl(fds[1], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
 		err = _get_platform_error()
+		fork_unlock_shared()
 		posix.close(fds[0])
 		posix.close(fds[1])
 		return
 	}
-	if posix.fcntl(fds[1], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
-		err = _get_platform_error()
-		posix.close(fds[0])
-		posix.close(fds[1])
-		return
-	}
+	fork_unlock_shared()
 
 	rf, r_err := _pipe_new_file(fds[0])
 	if r_err != nil {
