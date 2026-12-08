@@ -2091,8 +2091,30 @@ gb_internal void lb_fill_string(lbProcedure *p, lbAddr const &string, lbValue ba
 gb_internal lbValue lb_emit_struct_iv(lbProcedure *p, lbValue agg, lbValue field, i32 index) {
 	Type *t = base_type(agg.type);
 	i32 mapped_index = lb_convert_struct_index(p->module, t, index);
+
+	// A constant can carry an anonymous LLVM type of the same layout, e.g. a struct whose union
+	// field holds a variant (see llvm_const_named_struct_internal). insertvalue does not check
+	// the type, and the builder folds constants into an initializer LLVM then miscompiles, so
+	// reinterpret such a value through memory as the slot's own type.
+	LLVMValueRef value = field.value;
+	LLVMTypeRef slot_type = LLVMStructGetTypeAtIndex(LLVMTypeOf(agg.value), cast(unsigned)mapped_index);
+	if (LLVMTypeOf(value) != slot_type) {
+		bool failure = false;
+		if (LLVMIsConstant(value)) {
+			value = llvm_const_cast(p->module, value, slot_type, &failure);
+		} else {
+			failure = true;
+		}
+		if (failure) {
+			GB_ASSERT(lb_sizeof(LLVMTypeOf(field.value)) == lb_sizeof(slot_type));
+			lbAddr tmp = lb_add_local_generated(p, field.type, false);
+			LLVMBuildStore(p->builder, field.value, tmp.addr.value);
+			value = OdinLLVMBuildLoad(p, slot_type, tmp.addr.value);
+		}
+	}
+
 	lbValue res = {};
-	res.value = LLVMBuildInsertValue(p->builder, agg.value, field.value, cast(unsigned)mapped_index, "");
+	res.value = LLVMBuildInsertValue(p->builder, agg.value, value, cast(unsigned)mapped_index, "");
 	res.type = agg.type;
 	return res;
 }
