@@ -665,7 +665,7 @@ accept_exec :: proc(op: ^Operation) -> Op_Result {
 
 	for {
 		sockaddr: linux.Sock_Addr_Any
-		client, err := linux.accept(linux.Fd(op.accept.socket), &sockaddr, {.NONBLOCK})
+		client, err := linux.accept(linux.Fd(op.accept.socket), &sockaddr, {.NONBLOCK, .CLOEXEC})
 		if err == .EINTR {
 			continue
 		}

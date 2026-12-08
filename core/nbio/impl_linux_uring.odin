@@ -495,7 +495,7 @@ accept_exec :: proc(op: ^Operation) {
 		linux.Fd(op.accept.socket),
 		&op.accept._impl.sockaddr,
 		&op.accept._impl.sockaddr_len,
-		{.NONBLOCK},
+		{.NONBLOCK, .CLOEXEC},
 	))
 	timers_add(op.l, op, op.accept.expires)
 }

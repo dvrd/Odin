@@ -573,7 +573,7 @@ _process_start :: proc(desc: Process_Desc) -> (process: Process, err: Error) {
 		if desc.stdin != nil {
 			stdin_fd = linux.Fd(fd(desc.stdin))
 		} else {
-			stdin_fd, errno = linux.open("/dev/null", {})
+			stdin_fd, errno = linux.open("/dev/null", {.CLOEXEC})
 			if errno != .NONE {
 				write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 			}
@@ -584,7 +584,7 @@ _process_start :: proc(desc: Process_Desc) -> (process: Process, err: Error) {
 		if desc.stdout != nil {
 			stdout_fd = linux.Fd(fd(desc.stdout))
 		} else {
-			write_devnull, errno = linux.open("/dev/null", {.WRONLY})
+			write_devnull, errno = linux.open("/dev/null", {.WRONLY, .CLOEXEC})
 			if errno != .NONE {
 				write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 			}
@@ -595,7 +595,7 @@ _process_start :: proc(desc: Process_Desc) -> (process: Process, err: Error) {
 			stderr_fd = linux.Fd(fd(desc.stderr))
 		} else {
 			if write_devnull < 0 {
-				write_devnull, errno = linux.open("/dev/null", {.WRONLY})
+				write_devnull, errno = linux.open("/dev/null", {.WRONLY, .CLOEXEC})
 				if errno != .NONE {
 					write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 				}
@@ -603,13 +603,23 @@ _process_start :: proc(desc: Process_Desc) -> (process: Process, err: Error) {
 			stderr_fd = write_devnull
 		}
 
-		if _, errno = linux.dup2(stdin_fd, STDIN); errno != .NONE {
+		// dup2 clears close-on-exec on the target, except when source and target are
+		// the same descriptor (e.g. /dev/null landed on a closed stdio slot).
+		redirect :: proc(src, dst: linux.Fd) -> linux.Errno {
+			if src == dst {
+				return linux.fcntl(dst, linux.F_SETFD, linux.Fd(0)) // clear FD_CLOEXEC
+			}
+			_, errno := linux.dup2(src, dst)
+			return errno
+		}
+
+		if errno = redirect(stdin_fd, STDIN); errno != .NONE {
 			write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 		}
-		if _, errno = linux.dup2(stdout_fd, STDOUT); errno != .NONE {
+		if errno = redirect(stdout_fd, STDOUT); errno != .NONE {
 			write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 		}
-		if _, errno = linux.dup2(stderr_fd, STDERR); errno != .NONE {
+		if errno = redirect(stderr_fd, STDERR); errno != .NONE {
 			write_errno_to_parent_and_abort(child_pipe_fds[WRITE], errno)
 		}
 		if dir_fd != linux.AT_FDCWD {
