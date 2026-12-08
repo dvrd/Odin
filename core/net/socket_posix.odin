@@ -20,8 +20,28 @@ package net
 		Feoramund:       FreeBSD platform code
 */
 
+import "core:c"
+import "core:os"
 import "core:sys/posix"
 import "core:time"
+
+when ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+	// Both create descriptors close-on-exec atomically. Darwin has neither.
+	SOCK_CLOEXEC :: 0x8000 when ODIN_OS == .OpenBSD else 0x10000000
+
+	foreign import libc "system:c"
+	@(private="file")
+	foreign libc {
+		accept4 :: proc(socket: posix.FD, address: ^posix.sockaddr, address_len: ^posix.socklen_t, flags: c.int) -> posix.FD ---
+	}
+}
+
+// Marks a descriptor close-on-exec. Darwin cannot do it in the creating call, so it
+// creates under `os.fork_lock_shared` and marks before releasing the lock.
+@(private="file")
+mark_close_on_exec :: proc(fd: posix.FD) -> bool {
+	return posix.fcntl(fd, .SETFD, i32(posix.FD_CLOEXEC)) != -1
+}
 
 _SOCKET_OPTION_BROADCAST                 :: posix.Sock_Option.BROADCAST
 _SOCKET_OPTION_REUSE_ADDRESS             :: posix.Sock_Option.REUSEADDR
@@ -68,10 +88,28 @@ _create_socket :: proc(family: Address_Family, protocol: Socket_Protocol) -> (so
 		unreachable()
 	}
 
-	sock := posix.socket(c_family, c_type, c_protocol)
-	if sock < 0 {
-		err = _create_socket_error()
-		return
+	sock: posix.FD
+	when ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+		sock = posix.socket(c_family, posix.Sock(c.int(c_type) | SOCK_CLOEXEC), c_protocol)
+		if sock < 0 {
+			err = _create_socket_error()
+			return
+		}
+	} else {
+		os.fork_lock_shared()
+		sock = posix.socket(c_family, c_type, c_protocol)
+		if sock < 0 {
+			err = _create_socket_error()
+			os.fork_unlock_shared()
+			return
+		}
+		marked := mark_close_on_exec(sock)
+		os.fork_unlock_shared()
+		if !marked {
+			err = _create_socket_error()
+			posix.close(sock)
+			return
+		}
 	}
 
 	switch protocol {
@@ -174,10 +212,40 @@ _peer_endpoint :: proc(sock: Any_Socket) -> (ep: Endpoint, err: Socket_Info_Erro
 _accept_tcp :: proc(sock: TCP_Socket, options := DEFAULT_TCP_OPTIONS) -> (client: TCP_Socket, source: Endpoint, err: Accept_Error) {
 	addr: posix.sockaddr_storage
 	addr_len := posix.socklen_t(size_of(addr))
-	client_sock := posix.accept(posix.FD(sock), (^posix.sockaddr)(&addr), &addr_len)
-	if client_sock < 0 {
-		err = _accept_error()
-		return
+	client_sock: posix.FD
+	when ODIN_OS == .NetBSD || ODIN_OS == .OpenBSD {
+		client_sock = accept4(posix.FD(sock), (^posix.sockaddr)(&addr), &addr_len, SOCK_CLOEXEC)
+		if client_sock < 0 {
+			err = _accept_error()
+			return
+		}
+	} else {
+		// A blocking accept can wait indefinitely, and holding the lock that long
+		// would stall every process_start. Only a non-blocking listener (nbio and
+		// other async callers) accepts under the lock, so its gap is closed. A
+		// blocking listener marks right after accept returns.
+		listener_flags := posix.fcntl(posix.FD(sock), .GETFL, 0)
+		non_blocking := listener_flags >= 0 && .NONBLOCK in transmute(posix.O_Flags)listener_flags
+		if non_blocking {
+			os.fork_lock_shared()
+		}
+		client_sock = posix.accept(posix.FD(sock), (^posix.sockaddr)(&addr), &addr_len)
+		if client_sock < 0 {
+			err = _accept_error()
+			if non_blocking {
+				os.fork_unlock_shared()
+			}
+			return
+		}
+		marked := mark_close_on_exec(client_sock)
+		if non_blocking {
+			os.fork_unlock_shared()
+		}
+		if !marked {
+			err = _accept_error()
+			posix.close(client_sock)
+			return
+		}
 	}
 
 	client = TCP_Socket(client_sock)

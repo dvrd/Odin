@@ -3,6 +3,8 @@
 #+build !uefi
 package tests_core_os
 
+import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:log"
 import "core:sync"
@@ -309,4 +311,37 @@ test_process_exec_relative_to_current_dir :: proc(t: ^testing.T) {
 concat :: proc(parts: ..string) -> string {
 	s, _ := strings.concatenate(parts, context.temp_allocator)
 	return s
+}
+
+// A child must not inherit descriptors the parent holds: sockets and pipes are
+// close-on-exec from creation, and process_start's own /dev/null is too.
+@(test)
+test_process_does_not_inherit_descriptors :: proc(t: ^testing.T) {
+	sock, serr := net.create_socket(.IP4, .TCP)
+	testing.expect_value(t, serr, nil)
+	if serr != nil do return
+	defer net.close(sock)
+
+	r, w, perr := os.pipe()
+	testing.expect_value(t, perr, nil)
+	if perr != nil do return
+	defer os.close(r)
+	defer os.close(w)
+
+	script := fmt.tprintf(
+		"for fd in %v %v %v; do if [ -e /dev/fd/$fd ]; then echo $fd; fi; done",
+		net.any_socket_to_socket(sock), os.fd(r), os.fd(w),
+	)
+	state, stdout, stderr, err := os.process_exec({command = {"sh", "-c", script}}, context.allocator)
+	defer delete(stdout)
+	defer delete(stderr)
+
+	if err == .Unsupported {
+		log.warn("process_exec unsupported")
+		return
+	}
+
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, state.success, true)
+	testing.expectf(t, len(stdout) == 0, "child inherited descriptors: %q", string(stdout))
 }
