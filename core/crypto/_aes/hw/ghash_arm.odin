@@ -128,6 +128,44 @@ mul :: #force_inline proc "contextless" (a, k, kx: simd.u64x2) -> simd.u64x2 {
 	return reduce(lo, mid, hi)
 }
 
+// Ghash_Key layout: entries 0 ..< GHASH_STRIDE_HW hold the twisted powers
+// kw[i] = h^(GHASH_STRIDE_HW - i), and the next GHASH_STRIDE_HW hold kx[i] = bk(kw[i]),
+// so the last entry of each half is h^1.
+#assert(_GHASH_KEY_ENTRIES == 2 * GHASH_STRIDE_HW)
+
+// ghash_init_key prepares the GHASH key `key` for use with ghash_with_key.
+@(enable_target_feature = "neon,aes")
+ghash_init_key :: proc "contextless" (gk: ^Ghash_Key, key: []byte) #no_bounds_check {
+	if len(key) != _aes.GHASH_BLOCK_SIZE {
+		panic_contextless("aes/ghash: invalid key size")
+	}
+	init_powers(gk, load(key), GHASH_STRIDE_HW)
+}
+
+// Store the twisted h^1 .. h^n (n is 1 or GHASH_STRIDE_HW) into gk.
+@(private = "file", enable_target_feature = "neon,aes")
+init_powers :: #force_inline proc "contextless" (gk: ^Ghash_Key, h1w: simd.u64x2, n: int) #no_bounds_check {
+	k1w := twist(h1w)
+	k1x := bk(k1w)
+	store_power(gk, GHASH_STRIDE_HW - 1, k1w, k1x)
+	if n == 1 {
+		return
+	}
+
+	hnw := h1w
+	for i := GHASH_STRIDE_HW - 2; i >= 0; i -= 1 {
+		hnw = mul(hnw, k1w, k1x)
+		kw := twist(hnw)
+		store_power(gk, i, kw, bk(kw))
+	}
+}
+
+@(private = "file", enable_target_feature = "neon")
+store_power :: #force_inline proc "contextless" (gk: ^Ghash_Key, i: int, kw, kx: simd.u64x2) #no_bounds_check {
+	intrinsics.unaligned_store((^simd.u64x2)(&gk._powers[i]), kw)
+	intrinsics.unaligned_store((^simd.u64x2)(&gk._powers[GHASH_STRIDE_HW + i]), kx)
+}
+
 // ghash calculates the GHASH of data, with the key `key`, and input `dst`
 // and `data`, and stores the resulting digest in `dst`.
 //
@@ -139,29 +177,34 @@ ghash :: proc "contextless" (dst, key, data: []byte) #no_bounds_check {
 		panic_contextless("aes/ghash: invalid dst or key size")
 	}
 
-	// Load key and dst (h and y), and twist the key.
+	// Only derive the powers of h that data is long enough to use.
+	gk: Ghash_Key = ---
+	init_powers(&gk, load(key), GHASH_STRIDE_HW if len(data) >= GHASH_STRIDE_BYTES_HW else 1)
+	ghash_with_key(dst, &gk, data)
+}
+
+// ghash_with_key is ghash with a key prepared by ghash_init_key.
+@(enable_target_feature = "neon,aes")
+ghash_with_key :: proc "contextless" (dst: []byte, gk: ^Ghash_Key, data: []byte) #no_bounds_check {
+	if len(dst) != _aes.GHASH_BLOCK_SIZE {
+		panic_contextless("aes/ghash: invalid dst size")
+	}
+
 	yw := load(dst)
-	h1w := load(key)
-	k1w := twist(h1w)
-	k1x := bk(k1w)
+	k1w := intrinsics.unaligned_load((^simd.u64x2)(&gk._powers[GHASH_STRIDE_HW - 1]))
+	k1x := intrinsics.unaligned_load((^simd.u64x2)(&gk._powers[2 * GHASH_STRIDE_HW - 1]))
 
 	// Process 8 blocks at a time
 	buf := data
 	l := len(buf)
 	if l >= GHASH_STRIDE_BYTES_HW {
-		// Compute the twisted h^8 down to h^1. Block i of the stride gets
-		// multiplied by kw[i] = h^(8 - i), so the whole stride only needs
-		// one reduction.
+		// Block i of the stride gets multiplied by kw[i] = h^(8 - i), so the
+		// whole stride only needs one reduction.
 		kw: [GHASH_STRIDE_HW]simd.u64x2 = ---
 		kx: [GHASH_STRIDE_HW]simd.u64x2 = ---
-		kw[GHASH_STRIDE_HW - 1], kx[GHASH_STRIDE_HW - 1] = k1w, k1x
-		hnw := h1w
-		for i := GHASH_STRIDE_HW - 2; i >= 0; i -= 1 {
-			hnw = mul(hnw, k1w, k1x)
-			kw[i] = twist(hnw)
-		}
-		#unroll for i in 0 ..< GHASH_STRIDE_HW - 1 {
-			kx[i] = bk(kw[i])
+		#unroll for i in 0 ..< GHASH_STRIDE_HW {
+			kw[i] = intrinsics.unaligned_load((^simd.u64x2)(&gk._powers[i]))
+			kx[i] = intrinsics.unaligned_load((^simd.u64x2)(&gk._powers[GHASH_STRIDE_HW + i]))
 		}
 
 		for l >= GHASH_STRIDE_BYTES_HW {

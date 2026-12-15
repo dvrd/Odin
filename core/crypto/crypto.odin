@@ -38,17 +38,23 @@ compare_constant_time :: proc "contextless" (a, b: []byte) -> int {
 // The execution time of this routine is constant regardless of the
 // contents of the memory being compared.
 @(optimization_mode="none")
-compare_byte_ptrs_constant_time :: proc "contextless" (a, b: ^byte, n: int) -> int {
-	x := ([^]byte)(a)[:n]
-	y := ([^]byte)(b)[:n]
+compare_byte_ptrs_constant_time :: proc "contextless" (a, b: ^byte, n: int) -> int #no_bounds_check {
+	x := ([^]byte)(a)
+	y := ([^]byte)(b)
 
-	v: byte
-	for i in 0..<n {
-		v |= x[i] ~ y[i]
+	// Accumulate the differences a word at a time, then a byte at a time
+	// for the tail.  Every byte is visited whatever the contents, and
+	// optimization_mode="none" keeps the compiler from adding an early exit.
+	v: u64
+	i := 0
+	for ; i + 8 <= n; i += 8 {
+		v |= intrinsics.unaligned_load((^u64)(&x[i])) ~ intrinsics.unaligned_load((^u64)(&y[i]))
+	}
+	for ; i < n; i += 1 {
+		v |= u64(x[i] ~ y[i])
 	}
 
-	// After the loop, v == 0 if and only if (⟺) a == b.  The subtraction will underflow
-	// if and only if (⟺) v == 0, setting the sign-bit, which gets returned.
+	// After the loops, v == 0 if and only if (⟺) a == b.
 	return int(subtle.eq(0, v))
 }
 
