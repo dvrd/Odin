@@ -22,6 +22,10 @@ GCM_P_MAX :: 0xfffffffe0 // 2^39 - 256 bits -> bytes
 // Context_GCM is a keyed AES-GCM instance.
 Context_GCM :: struct {
 	_impl:           Context_Impl,
+	// H = CIPH(k, 0^128) depends only on the key, so it is derived once.
+	_h:              [_aes.GHASH_KEY_SIZE]byte,
+	// The powers of H for the hardware GHASH, when it is used.
+	_ghash_key:      aes_hw.Ghash_Key,
 	_is_initialized: bool,
 }
 
@@ -32,6 +36,17 @@ init_gcm :: proc(ctx: ^Context_GCM, key: []byte, impl := DEFAULT_IMPLEMENTATION)
 
 	}
 	init_impl(&ctx._impl, key, impl)
+
+	// 1. Let H = CIPH(k, 0^128)
+	ctx._h = {}
+	ctx._ghash_key = {}
+	switch &k in ctx._impl {
+	case ct64.Context:
+		ct64.encrypt_block(&k, ctx._h[:], ctx._h[:])
+	case Context_Impl_Hardware:
+		init_gcm_hw(ctx, &k)
+	}
+
 	ctx._is_initialized = true
 }
 
@@ -46,24 +61,23 @@ seal_gcm :: proc(ctx: ^Context_GCM, dst, tag, iv, aad, plaintext: []byte) {
 	ensure(len(dst) == len(plaintext), "crypto/aes: invalid destination ciphertext size")
 	ensure(!bytes.alias_inexactly(dst, plaintext), "crypto/aes: dst and plaintext alias inexactly")
 
-	if impl, is_hw := ctx._impl.(Context_Impl_Hardware); is_hw {
-		gcm_seal_hw(&impl, dst, tag, iv, aad, plaintext)
+	// By pointer: the hardware context is the whole key schedule.
+	if impl, is_hw := &ctx._impl.(Context_Impl_Hardware); is_hw {
+		gcm_seal_hw(ctx, impl, dst, tag, iv, aad, plaintext)
 		return
 	}
 
-	h: [_aes.GHASH_KEY_SIZE]byte
 	j0: [_aes.GHASH_BLOCK_SIZE]byte
 	j0_enc: [_aes.GHASH_BLOCK_SIZE]byte
 	s: [_aes.GHASH_TAG_SIZE]byte
-	init_ghash_ct64(ctx, &h, &j0, &j0_enc, iv)
+	init_ghash_ct64(ctx, &j0, &j0_enc, iv)
 
 	// Note: Our GHASH implementation handles appending padding.
-	ct64.ghash(s[:], h[:], aad)
-	gctr_ct64(ctx, dst, &s, plaintext, &h, &j0, true)
-	final_ghash_ct64(&s, &h, &j0_enc, len(aad), len(plaintext))
+	ct64.ghash(s[:], ctx._h[:], aad)
+	gctr_ct64(ctx, dst, &s, plaintext, &ctx._h, &j0, true)
+	final_ghash_ct64(&s, &ctx._h, &j0_enc, len(aad), len(plaintext))
 	copy(tag, s[:])
 
-	zero_explicit(&h, len(h))
 	zero_explicit(&j0, len(j0))
 	zero_explicit(&j0_enc, len(j0_enc))
 }
@@ -82,26 +96,24 @@ open_gcm :: proc(ctx: ^Context_GCM, dst, iv, aad, ciphertext, tag: []byte) -> bo
 	ensure(len(dst) == len(ciphertext), "crypto/aes: invalid destination plaintext size")
 	ensure(!bytes.alias_inexactly(dst, ciphertext), "crypto/aes: dst and ciphertext alias inexactly")
 
-	if impl, is_hw := ctx._impl.(Context_Impl_Hardware); is_hw {
-		return gcm_open_hw(&impl, dst, iv, aad, ciphertext, tag)
+	if impl, is_hw := &ctx._impl.(Context_Impl_Hardware); is_hw {
+		return gcm_open_hw(ctx, impl, dst, iv, aad, ciphertext, tag)
 	}
 
-	h: [_aes.GHASH_KEY_SIZE]byte
 	j0: [_aes.GHASH_BLOCK_SIZE]byte
 	j0_enc: [_aes.GHASH_BLOCK_SIZE]byte
 	s: [_aes.GHASH_TAG_SIZE]byte
-	init_ghash_ct64(ctx, &h, &j0, &j0_enc, iv)
+	init_ghash_ct64(ctx, &j0, &j0_enc, iv)
 
-	ct64.ghash(s[:], h[:], aad)
-	gctr_ct64(ctx, dst, &s, ciphertext, &h, &j0, false)
-	final_ghash_ct64(&s, &h, &j0_enc, len(aad), len(ciphertext))
+	ct64.ghash(s[:], ctx._h[:], aad)
+	gctr_ct64(ctx, dst, &s, ciphertext, &ctx._h, &j0, false)
+	final_ghash_ct64(&s, &ctx._h, &j0_enc, len(aad), len(ciphertext))
 
 	ok := crypto.compare_constant_time(s[:], tag) == 1
 	if !ok {
 		zero_explicit(raw_data(dst), len(dst))
 	}
 
-	zero_explicit(&h, len(h))
 	zero_explicit(&j0, len(j0))
 	zero_explicit(&j0_enc, len(j0_enc))
 	zero_explicit(&s, len(s))
@@ -113,6 +125,8 @@ open_gcm :: proc(ctx: ^Context_GCM, dst, iv, aad, ciphertext, tag: []byte) -> bo
 // re-initialized to be used again.
 reset_gcm :: proc "contextless" (ctx: ^Context_GCM) {
 	reset_impl(&ctx._impl)
+	zero_explicit(&ctx._h, size_of(ctx._h))
+	zero_explicit(&ctx._ghash_key, size_of(ctx._ghash_key))
 	ctx._is_initialized = false
 }
 
@@ -130,15 +144,12 @@ gcm_validate_common_slice_sizes :: proc(tag, iv, aad, text: []byte) {
 @(private = "file")
 init_ghash_ct64 :: proc(
 	ctx: ^Context_GCM,
-	h: ^[_aes.GHASH_KEY_SIZE]byte,
 	j0: ^[_aes.GHASH_BLOCK_SIZE]byte,
 	j0_enc: ^[_aes.GHASH_BLOCK_SIZE]byte,
 	iv: []byte,
 ) {
 	impl := &ctx._impl.(ct64.Context)
-
-	// 1. Let H = CIPH(k, 0^128)
-	ct64.encrypt_block(impl, h[:], h[:])
+	h := &ctx._h
 
 	// Define a block, J0, as follows:
 	if l := len(iv); l == GCM_IV_SIZE {
