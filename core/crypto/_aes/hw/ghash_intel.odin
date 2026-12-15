@@ -147,6 +147,65 @@ square_f128 :: #force_inline proc "contextless" (kw: x86.__m128i) -> (x86.__m128
 	return pbk(z0, z1)
 }
 
+// Ghash_Key layout: (hNw, hNx) for N = 1 .. 4 in entries 2(N-1) and 2(N-1) + 1.
+#assert(_GHASH_KEY_ENTRIES == 2 * GHASH_STRIDE_HW)
+
+// ghash_init_key prepares the GHASH key `key` for use with ghash_with_key.
+@(enable_target_feature = "sse2,ssse3,pclmul")
+ghash_init_key :: proc "contextless" (gk: ^Ghash_Key, key: []byte) #no_bounds_check {
+	if len(key) != _aes.GHASH_BLOCK_SIZE {
+		panic_contextless("aes/ghash: invalid key size")
+	}
+	init_powers(gk, key, GHASH_STRIDE_HW)
+}
+
+// Store h^1 .. h^n (n is 1 or GHASH_STRIDE_HW) into gk.
+@(private = "file", enable_target_feature = "sse2,ssse3,pclmul")
+init_powers :: #force_inline proc "contextless" (gk: ^Ghash_Key, key: []byte, n: int) #no_bounds_check {
+	h1w := byteswap(intrinsics.unaligned_load((^x86.__m128i)(raw_data(key))))
+	h1x := bk(h1w)
+	store_power(gk, 1, h1w, h1x)
+	if n == 1 {
+		return
+	}
+
+	// Compute h2 = h^2
+	h2w, h2x := square_f128(h1w)
+
+	// Compute h3 = h^3 = h*(h^2)
+	t1 := x86._mm_clmulepi64_si128(h1w, h2w, 0x11)
+	t3 := x86._mm_clmulepi64_si128(h1w, h2w, 0x00)
+	t2 := x86._mm_xor_si128(
+		x86._mm_clmulepi64_si128(h1x, h2x, 0x00),
+		x86._mm_xor_si128(t1, t3))
+	t0 := x86._mm_shuffle_epi32(t1, 0x0E)
+	t1 = x86._mm_xor_si128(t1, x86._mm_shuffle_epi32(t2, 0x0E))
+	t2 = x86._mm_xor_si128(t2, x86._mm_shuffle_epi32(t3, 0x0E))
+	t0, t1, t2, t3 = sl_256(t0, t1, t2, t3)
+	t0, t1 = reduce_f128(t0, t1, t2, t3)
+	h3w, h3x := pbk(t0, t1)
+
+	// Compute h4 = h^4 = (h^2)^2
+	h4w, h4x := square_f128(h2w)
+
+	store_power(gk, 2, h2w, h2x)
+	store_power(gk, 3, h3w, h3x)
+	store_power(gk, 4, h4w, h4x)
+}
+
+@(private = "file", enable_target_feature = "sse2")
+store_power :: #force_inline proc "contextless" (gk: ^Ghash_Key, n: int, hw, hx: x86.__m128i) #no_bounds_check {
+	intrinsics.unaligned_store((^x86.__m128i)(&gk._powers[2 * (n - 1)]), hw)
+	intrinsics.unaligned_store((^x86.__m128i)(&gk._powers[2 * (n - 1) + 1]), hx)
+}
+
+@(private = "file", require_results, enable_target_feature = "sse2")
+load_power :: #force_inline proc "contextless" (gk: ^Ghash_Key, n: int) -> (hw, hx: x86.__m128i) #no_bounds_check {
+	hw = intrinsics.unaligned_load((^x86.__m128i)(&gk._powers[2 * (n - 1)]))
+	hx = intrinsics.unaligned_load((^x86.__m128i)(&gk._powers[2 * (n - 1) + 1]))
+	return
+}
+
 // ghash calculates the GHASH of data, with the key `key`, and input `dst`
 // and `data`, and stores the resulting digest in `dst`.
 //
@@ -158,38 +217,33 @@ ghash :: proc "contextless" (dst, key, data: []byte) #no_bounds_check {
 		panic_contextless("aes/ghash: invalid dst or key size")
 	}
 
+	// Only derive the powers of h that data is long enough to use.
+	gk: Ghash_Key = ---
+	init_powers(&gk, key, GHASH_STRIDE_HW if len(data) >= GHASH_STRIDE_BYTES_HW else 1)
+	ghash_with_key(dst, &gk, data)
+}
+
+// ghash_with_key is ghash with a key prepared by ghash_init_key.
+@(enable_target_feature = "sse2,ssse3,pclmul")
+ghash_with_key :: proc "contextless" (dst: []byte, gk: ^Ghash_Key, data: []byte) #no_bounds_check {
+	if len(dst) != _aes.GHASH_BLOCK_SIZE {
+		panic_contextless("aes/ghash: invalid dst size")
+	}
+
 	// Note: BearSSL opts to copy the remainder into a zero-filled
 	// 64-byte buffer.  We do something slightly more simple.
 
-	// Load key and dst (h and y).
-	yw := intrinsics.unaligned_load((^x86.__m128i)(raw_data(dst)))
-	h1w := intrinsics.unaligned_load((^x86.__m128i)(raw_data(key)))
-	yw = byteswap(yw)
-	h1w = byteswap(h1w)
-	h1x := bk(h1w)
+	yw := byteswap(intrinsics.unaligned_load((^x86.__m128i)(raw_data(dst))))
+	h1w, h1x := load_power(gk, 1)
 
 	// Process 4 blocks at a time
 	buf := data
 	l := len(buf)
 	if l >= GHASH_STRIDE_BYTES_HW {
-		// Compute h2 = h^2
-		h2w, h2x := square_f128(h1w)
-
-		// Compute h3 = h^3 = h*(h^2)
-		t1 := x86._mm_clmulepi64_si128(h1w, h2w, 0x11)
-		t3 := x86._mm_clmulepi64_si128(h1w, h2w, 0x00)
-		t2 := x86._mm_xor_si128(
-			x86._mm_clmulepi64_si128(h1x, h2x, 0x00),
-			x86._mm_xor_si128(t1, t3))
-		t0 := x86._mm_shuffle_epi32(t1, 0x0E)
-		t1 = x86._mm_xor_si128(t1, x86._mm_shuffle_epi32(t2, 0x0E))
-		t2 = x86._mm_xor_si128(t2, x86._mm_shuffle_epi32(t3, 0x0E))
-		t0, t1, t2, t3 = sl_256(t0, t1, t2, t3)
-		t0, t1 = reduce_f128(t0, t1, t2, t3)
-		h3w, h3x := pbk(t0, t1)
-
-		// Compute h4 = h^4 = (h^2)^2
-		h4w, h4x := square_f128(h2w)
+		h2w, h2x := load_power(gk, 2)
+		h3w, h3x := load_power(gk, 3)
+		h4w, h4x := load_power(gk, 4)
+		t0, t1, t2, t3: x86.__m128i
 
 		for l >= GHASH_STRIDE_BYTES_HW {
 			aw0 := intrinsics.unaligned_load((^x86.__m128i)(raw_data(buf)))

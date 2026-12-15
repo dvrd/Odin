@@ -64,6 +64,17 @@ is_vaes_supported :: proc "contextless" () -> bool {
 	}
 }
 
+// Ghash_Key is a GHASH key prepared once by ghash_init_key (the powers of
+// the key, in the layout the hardware GHASH uses), so that ghash_with_key
+// does no per-call key setup.  It holds key material: sanitize it when done.
+Ghash_Key :: struct {
+	// Stored as bytes rather than vectors for the same reason as Context.
+	_powers: [_GHASH_KEY_ENTRIES][16]byte,
+}
+
+@(private)
+_GHASH_KEY_ENTRIES :: 16 when ODIN_ARCH == .arm64 else 8 when ODIN_ARCH == .amd64 else 1
+
 // Context is a keyed AES (ECB) instance.
 Context :: struct {
 	// Note: The ideal thing to do is for the expanded round keys to be
