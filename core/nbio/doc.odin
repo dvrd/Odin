@@ -206,6 +206,39 @@ You can override backend selection at compile time with `-define:ODIN_NBIO_BACKE
 
 Use `backend()` to query which `Backend` is active on an event loop at runtime.
 
+**Cancellation and connection lifetimes**:
+
+`remove` withdraws an operation silently. `cancel` cancels an operation and
+still delivers its callback once the kernel is done with its buffers. Neither
+undoes bytes already transferred.
+
+After `cancel`, keep the buffers and callback state alive until completion.
+Inspect `Operation.canceled` before operation-specific errors. Repeated
+requests before completion are harmless. The operation pointer becomes invalid
+after its callback (or removal). Both cancellation APIs require the owning loop
+thread, and the application must continue ticking to receive completions.
+
+For managed TCP lifetimes, `TCP_Async_Connection` implements the independent
+`core:net.Async_Connection` contract. Initialize it with an existing connected
+socket and `tcp_async_connection_init`, then obtain the interface with
+`tcp_async_connection`. Initialization associates the socket with the current
+loop; success transfers ownership, failure leaves it with the caller.
+
+Submit reads and writes with `net.async_read` and `net.async_write`, using a
+caller-owned `net.Async_Operation` with a callback. Buffers and operation state
+must remain valid until callback. Submission errors reject the operation and
+produce no callback. The adapter allows one read and one write in flight and
+rejects additional operations with Operation_Pending. It allocates no OS thread
+per connection and uses the existing platform backend. Keep callbacks short;
+offload CPU-intensive work to workers and schedule results onto the owning loop.
+
+`net.async_cancel` delivers Cancelled when cancellation stops an operation.
+`net.async_close` rejects new I/O, cancels pending work, drains its callbacks,
+then closes the socket and delivers close completion. Interrupted work reports
+Closed; already-completed work can retain its original result. Free the adapter
+only in or after close completion. Do not use raw socket operations after
+ownership transfers. An absolute deadline belongs to each submitted operation;
+zero disables it. The blocking Connection/io.Stream APIs remain separate.
 
 **Why does the design of this package use callbacks?**
 
