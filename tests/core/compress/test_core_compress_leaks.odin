@@ -10,6 +10,7 @@ import "core:compress/lzma"
 import pkzip_legacy "core:compress/pkzip-legacy"
 import "core:compress/ppmd"
 import "core:compress/shoco"
+import "core:compress/zstd"
 import "core:io"
 import "core:mem"
 import "core:testing"
@@ -271,6 +272,29 @@ test_leak_reader_init_bad_input :: proc(t: ^testing.T) {
 		ppmd.reader_destroy(&r)
 	}
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+zstd_allocation_errors :: proc(t: ^testing.T) {
+	// A small read buffer makes the decoder gather compressed blocks across refills.
+	leak_oom_sweep(t, "zstd context", proc(allocator: runtime.Allocator) -> compress.Error {
+		output: [dynamic]byte
+		defer delete(output)
+		br: bytes.Reader
+		backing: [64]byte
+		ctx := compress.init_context(bytes.reader_init(&br, ZSTD_VECTOR_PAGE_3), &output, backing[:])
+		defer compress.destroy_context(&ctx)
+		return zstd.decompress(&ctx, allocator = allocator)
+	})
+	leak_oom_sweep(t, "zstd reader", proc(allocator: runtime.Allocator) -> compress.Error {
+		buf: bytes.Buffer
+		defer bytes.buffer_destroy(&buf)
+		br: bytes.Reader
+		backing: [64]byte
+		ctx := compress.init_context(bytes.reader_init(&br, ZSTD_VECTOR_PAGE_3), buffer = backing[:])
+		defer compress.destroy_context(&ctx)
+		return zstd.decompress_to_writer(bytes.buffer_to_stream(&buf), &ctx, allocator = allocator)
+	})
 }
 
 @(test)
