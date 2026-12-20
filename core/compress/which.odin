@@ -4,7 +4,8 @@ package compress
 Detects a compressed stream's format from its first bytes
 
 `.lzma` and zlib have no magic number; their headers are checked for plausible values instead,
-so other data can be mistaken for them.
+so other data can be mistaken for them. LZ4 and Zstandard share the same skippable frame
+magic numbers, so those alone don't identify either format.
 
 Inputs:
 - data: The stream's first bytes; 13 are enough for every format
@@ -22,6 +23,8 @@ which :: proc "contextless" (data: []u8) -> (format: Stream_Format) {
 		return .BZip2
 	case len(data) >= 4 && data[0] == 0x04 && data[1] == 0x22 && data[2] == 0x4d && data[3] == 0x18:
 		return .LZ4_Frame
+	case len(data) >= 4 && data[0] == 0x28 && data[1] == 0xb5 && data[2] == 0x2f && data[3] == 0xfd:
+		return .Zstandard
 	case len(data) >= 5 && data[0] == 'L' && data[1] == 'Z' && data[2] == 'I' && data[3] == 'P' && data[4] == 1:
 		return .Lzip
 	case _is_lzma_alone(data):

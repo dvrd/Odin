@@ -18,6 +18,7 @@ package all
 // @(require) import "core:compress/gzip"
 @(require) import "core:compress/zlib"
 @(require) import "core:compress/bzip2"
+@(require) import "core:compress/zstd"
 @(require) import pkzip_legacy "core:compress/pkzip-legacy"
 
 @(require) import "core:container/avl"

@@ -7,7 +7,7 @@ Types and input handling shared by the compression packages below `core:compress
 - `which` detects a stream's format from its first bytes
 
 The codecs are their own packages: `deflate` (with gzip and zlib), `bzip2`, `lz4`, `lzma` (with
-lzip), `xz`, `ppmd`, `pkzip-legacy`, `shoco` and `filters`.
+lzip), `xz`, `zstd` (decompression only), `ppmd`, `pkzip-legacy`, `shoco` and `filters`.
 */
 package compress
 
@@ -105,6 +105,7 @@ Stream_Format :: enum u8 {
 	XZ,
 	LZMA_Alone,  // A `.lzma` file
 	Lzip,
+	Zstandard,
 }
 
 // A `.lzma` header's size: properties byte, dictionary size and uncompressed size
@@ -142,6 +143,7 @@ SHRINK_EXPANSION_MAX    :: 8192
 REDUCE_EXPANSION_MAX    :: 512
 IMPLODE_EXPANSION_MAX   :: 256
 LZMA_EXPANSION_MAX      :: 7168
+ZSTD_EXPANSION_MAX      :: 32768  // A 128 KiB run from a three-byte block header and one byte
 
 // Any error a compression package returns
 Error :: union #shared_nil {
@@ -157,6 +159,7 @@ Error :: union #shared_nil {
 	BCJ2_Error,
 	XZ_Error,
 	LZIP_Error,
+	ZSTD_Error,
 	io.Error,
 	runtime.Allocator_Error,
 }
@@ -299,6 +302,19 @@ LZIP_Error :: enum {
 	Data_CRC_Invalid,
 	Data_Size_Invalid,
 	Member_Size_Invalid,
+}
+
+// Zstandard's errors
+ZSTD_Error :: enum {
+	None = 0,
+	Invalid_Magic,
+	Reserved_Bit_Set,
+	Dictionary_Required,  // External dictionaries aren't supported
+	Invalid_Block_Type,
+	Block_Too_Large,
+	Corrupt_Data,
+	Invalid_Offset,
+	Content_Checksum_Failed,
 }
 
 // zlib's errors

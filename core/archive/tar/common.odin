@@ -201,7 +201,7 @@ _sniff :: proc "contextless" (head: []u8) -> (sniffed: Sniffed) {
 	case .LZ4_Frame: return .LZ4
 	case .XZ:        return .XZ
 	case .Lzip:      return .Lzip
-	case .LZMA_Alone, .Zlib, .Unknown:
+	case .LZMA_Alone, .Zlib, .Zstandard, .Unknown:
 	}
 	if len(head) >= 262 && string(head[257:262]) == "ustar" {
 		return .Plain
