@@ -442,13 +442,14 @@ skip :: proc(z: ^Context, offset: i64) -> (err: io.Error) #no_bounds_check {
 	remaining := offset - i64(len(z.window))
 	z.window   = z.window[len(z.window):]
 
-	if position, seek_err := io.seek(z.input, remaining, .Current); seek_err == nil {
+	// A seek can go past EOF and some streams report only their remaining
+	// size. Seek to the last byte to skip and read it to check it exists.
+	if _, seek_err := io.seek(z.input, remaining - 1, .Current); seek_err == nil {
 		z.buffer = z.backing[:0]
 		z.window = z.buffer
-		if size, size_err := io.size(z.input); size_err == nil && position > size {
-			return .Short_Buffer
-		}
-		return nil
+		last: [1]byte
+		_, err = io.read_full(z.input, last[:])
+		return .Short_Buffer if err == .EOF || err == .Unexpected_EOF else err
 	}
 
 	for remaining > 0 {

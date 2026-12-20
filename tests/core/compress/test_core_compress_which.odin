@@ -1,6 +1,7 @@
 package test_core_compress
 
 import "core:compress"
+import "core:compress/zstd"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -9,6 +10,10 @@ TEST_SUITE_PATH_TAR :: ODIN_ROOT + "tests/core/assets/TAR/"
 
 @(test)
 zstd_which :: proc(t: ^testing.T) {
+	packed: [dynamic]u8
+	defer delete(packed)
+	testing.expect_value(t, zstd.compress(&packed, ZSTD_SAMPLE), nil)
+	testing.expect_value(t, compress.which(packed[:]), compress.Stream_Format.Zstandard)
 	testing.expect_value(t, compress.which(ZSTD_VECTOR_EMPTY_1), compress.Stream_Format.Zstandard)
 	testing.expect_value(t, compress.which({0x28, 0xb5, 0x2f, 0xfd}), compress.Stream_Format.Zstandard)
 	testing.expect_value(t, compress.which({0x28, 0xb5, 0x2f}), compress.Stream_Format.Unknown)

@@ -7,11 +7,13 @@ import "core:compress/lz4"
 import "core:compress/lzma"
 import "core:compress/ppmd"
 import "core:compress/xz"
+import "core:compress/zstd"
 import "core:io"
 import "core:testing"
 
 Input_Codec :: enum {
 	BZip2,
+	Zstd,
 	LZ4,
 	Gzip,
 	Zlib,
@@ -78,6 +80,8 @@ input_codec_pack :: proc(codec: Input_Codec, text: []byte, packed: ^[dynamic]byt
 	switch codec {
 	case .BZip2:
 		err = bzip2.compress(packed, text, .Level_1)
+	case .Zstd:
+		err = zstd.compress(packed, text, .Level_1)
 	case .LZ4:
 		err = lz4.compress_frame(packed, text, .Level_1, {block_max_size = .Max_64KiB, flags = lz4.DEFAULT_FRAME_FLAGS})
 	case .Gzip:
@@ -102,6 +106,7 @@ input_codec_unpack :: proc(codec: Input_Codec, mode: Input_Mode, ctx: ^compress.
 	case .One_Shot:
 		switch codec {
 		case .BZip2: return bzip2.decompress(ctx)
+		case .Zstd:  return zstd.decompress(ctx)
 		case .LZ4:   return lz4.decompress_frame(ctx)
 		case .Gzip:  return deflate.decompress_gzip(ctx)
 		case .Zlib:  return deflate.decompress_zlib(ctx)
@@ -114,6 +119,7 @@ input_codec_unpack :: proc(codec: Input_Codec, mode: Input_Mode, ctx: ^compress.
 		w  := append_writer(&aw)
 		switch codec {
 		case .BZip2: return bzip2.decompress_to_writer(w, ctx)
+		case .Zstd:  return zstd.decompress_to_writer(w, ctx)
 		case .LZ4:   return lz4.decompress_frame_to_writer(w, ctx)
 		case .Gzip:  return deflate.decompress_gzip_to_writer(w, ctx)
 		case .Zlib:  return deflate.decompress_zlib_to_writer(w, ctx)
@@ -128,6 +134,11 @@ input_codec_unpack :: proc(codec: Input_Codec, mode: Input_Mode, ctx: ^compress.
 			defer bzip2.reader_destroy(&r)
 			bzip2.reader_init(&r, ctx) or_return
 			return input_drain(&r, bzip2.reader_read, output)
+		case .Zstd:
+			r: zstd.Reader
+			defer zstd.reader_destroy(&r)
+			zstd.reader_init(&r, ctx) or_return
+			return input_drain(&r, zstd.reader_read, output)
 		case .LZ4:
 			r: lz4.Frame_Reader
 			defer lz4.frame_reader_destroy(&r)

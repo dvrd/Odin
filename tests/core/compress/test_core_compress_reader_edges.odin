@@ -7,12 +7,14 @@ import "core:compress/deflate"
 import "core:compress/lz4"
 import "core:compress/lzma"
 import "core:compress/ppmd"
+import "core:compress/zstd"
 import "core:fmt"
 import "core:io"
 import "core:testing"
 
 Edge_Codec :: enum {
 	BZip2,
+	Zstd,
 	LZ4,
 	Inflate,
 	LZMA,
@@ -65,6 +67,8 @@ edge_pack :: proc(codec: Edge_Codec, text: []byte, packed: ^[dynamic]byte) -> (p
 	switch codec {
 	case .BZip2:
 		err = bzip2.compress(packed, text, .Level_1)
+	case .Zstd:
+		err = zstd.compress(packed, text, .Level_1)
 	case .LZ4:
 		err = lz4.compress_frame(packed, text, .Level_1, {block_max_size = .Max_64KiB, flags = lz4.DEFAULT_FRAME_FLAGS})
 	case .Inflate:
@@ -95,6 +99,7 @@ edge_unpack :: proc(codec: Edge_Codec, pull: bool, packed: []byte, props: Edge_P
 		w  := append_writer(&aw)
 		switch codec {
 		case .BZip2:   return bzip2.decompress_to_writer(w, &ctx, -1, options)
+		case .Zstd:    return zstd.decompress_to_writer(w, &ctx, -1, options)
 		case .LZ4:     return lz4.decompress_frame_to_writer(w, &ctx, -1, options)
 		case .Inflate: return deflate.decompress_gzip_to_writer(w, &ctx, -1, options)
 		case .LZMA:    return lzma.decompress_raw_to_writer(w, &ctx, props.lzma, -1, options)
@@ -110,6 +115,11 @@ edge_unpack :: proc(codec: Edge_Codec, pull: bool, packed: []byte, props: Edge_P
 		defer bzip2.reader_destroy(&r)
 		bzip2.reader_init(&r, &ctx, -1, options) or_return
 		return edge_drain(&r, bzip2.reader_read, buffer, output)
+	case .Zstd:
+		r: zstd.Reader
+		defer zstd.reader_destroy(&r)
+		zstd.reader_init(&r, &ctx, -1, options) or_return
+		return edge_drain(&r, zstd.reader_read, buffer, output)
 	case .LZ4:
 		r: lz4.Frame_Reader
 		defer lz4.frame_reader_destroy(&r)
@@ -171,6 +181,23 @@ reader_empty_read_before_error :: proc(t: ^testing.T) {
 		defer delete(output)
 		testing.expect_value(t, final, compress.Error(compress.BZip2_Error.Stream_Checksum_Failed))
 		testing.expect(t, bytes.equal(output[:], data), "bzip2: output differs")
+	}
+	{
+		packed: [dynamic]byte
+		defer delete(packed)
+		testing.expect_value(t, zstd.compress(&packed, data), nil)
+		packed[len(packed) - 3] ~= 0x55
+		input := packed[:]
+		ctx := compress.init_context(&input)
+		r: zstd.Reader
+		defer zstd.reader_destroy(&r)
+		testing.expect_value(t, zstd.reader_init(&r, &ctx), nil)
+		output, final := empty_read_drain(t, "zstd", &r, zstd.reader_read,
+			proc(r: ^zstd.Reader) -> bool { return r.flushed < r.written },
+			proc(r: ^zstd.Reader) -> compress.Error { return r.err })
+		defer delete(output)
+		testing.expect_value(t, final, compress.Error(compress.ZSTD_Error.Content_Checksum_Failed))
+		testing.expect(t, bytes.equal(output[:], data), "zstd: output differs")
 	}
 	{
 		packed: [dynamic]byte

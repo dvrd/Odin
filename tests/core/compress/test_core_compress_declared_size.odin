@@ -8,6 +8,7 @@ import "core:compress/lz4"
 import "core:compress/lzma"
 import "core:compress/ppmd"
 import "core:compress/xz"
+import "core:compress/zstd"
 import "core:io"
 import "core:testing"
 
@@ -17,6 +18,7 @@ Declared_Codec :: enum {
 	Gzip,
 	Deflate64,
 	BZip2,
+	Zstd,
 	LZ4_Frame,
 	LZ4_Frame_Sized,
 	LZ4_Block,
@@ -93,6 +95,8 @@ declared_encode :: proc(t: ^testing.T, codec: Declared_Codec, data: []byte) -> (
 		err = deflate.compress_raw64_to_dynamic(&s.packed, data)
 	case .BZip2:
 		err = bzip2.compress_to_dynamic(&s.packed, data)
+	case .Zstd:
+		err = zstd.compress_to_dynamic(&s.packed, data)
 	case .LZ4_Frame:
 		err = lz4.compress_frame_to_dynamic(&s.packed, data, .Level_1, {flags = {.Content_Checksum}})
 	case .LZ4_Frame_Sized:
@@ -128,6 +132,7 @@ declared_decode :: proc(codec: Declared_Codec, path: Declared_Path, s: ^Declared
 		case .Gzip:             return deflate.decompress_gzip_from_bytes(out, input, expected)
 		case .Deflate64:        return deflate.decompress_raw64_from_bytes(out, input, expected)
 		case .BZip2:            return bzip2.decompress_from_bytes(out, input, expected)
+		case .Zstd:             return zstd.decompress_from_bytes(out, input, expected)
 		case .LZ4_Frame, .LZ4_Frame_Sized:
 			return lz4.decompress_frame_from_bytes(out, input, expected)
 		case .LZ4_Block:        return lz4.decompress_block_from_bytes(out, input, expected)
@@ -159,6 +164,7 @@ declared_decode :: proc(codec: Declared_Codec, path: Declared_Path, s: ^Declared
 		case .Gzip:             return deflate.decompress_gzip_from_context(&ctx, expected)
 		case .Deflate64:        return deflate.decompress_raw64_from_context(&ctx, expected)
 		case .BZip2:            return bzip2.decompress_from_context(&ctx, expected)
+		case .Zstd:             return zstd.decompress_from_context(&ctx, expected)
 		case .LZ4_Frame, .LZ4_Frame_Sized:
 			return lz4.decompress_frame_from_context(&ctx, expected)
 		case .LZ4_Block:        return lz4.decompress_block_from_context(&ctx, expected)
@@ -178,6 +184,7 @@ declared_decode :: proc(codec: Declared_Codec, path: Declared_Path, s: ^Declared
 		case .Gzip:             err = deflate.decompress_gzip_to_writer(w, &ctx, expected)
 		case .Deflate64:        err = deflate.decompress_raw64_to_writer(w, &ctx, expected)
 		case .BZip2:            err = bzip2.decompress_to_writer(w, &ctx, expected)
+		case .Zstd:             err = zstd.decompress_to_writer(w, &ctx, expected)
 		case .LZ4_Frame, .LZ4_Frame_Sized:
 			err = lz4.decompress_frame_to_writer(w, &ctx, expected)
 		case .LZ4_Block:        err = compress.General_Error.Unimplemented
@@ -202,6 +209,11 @@ declared_decode :: proc(codec: Declared_Codec, path: Declared_Path, s: ^Declared
 			bzip2.reader_init(&r, &ctx, expected) or_return
 			defer bzip2.reader_destroy(&r)
 			return declared_read_all(&r, bzip2.reader_read, out)
+		case .Zstd:
+			r: zstd.Reader
+			zstd.reader_init(&r, &ctx, expected) or_return
+			defer zstd.reader_destroy(&r)
+			return declared_read_all(&r, zstd.reader_read, out)
 		case .LZ4_Frame, .LZ4_Frame_Sized:
 			r: lz4.Frame_Reader
 			lz4.frame_reader_init(&r, &ctx, expected) or_return

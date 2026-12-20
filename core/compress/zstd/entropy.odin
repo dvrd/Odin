@@ -6,15 +6,15 @@ import "core:slice"
 // FSE table descriptions are read forwards, low bit first. Each field spans at most
 // two bytes since the largest table has 512 states.
 @(private)
-Forward_Bits :: struct {
+ZSTD_Forward_Bits :: struct {
 	data: []u8,
 	pos:  u32,
 }
 
 @(private)
-forward :: proc(r: ^Forward_Bits, n: u32) -> (value: u32, err: Error) {
+zstd_forward :: proc(r: ^ZSTD_Forward_Bits, n: u32) -> (value: u32, err: Error) {
 	assert(n > 0 && n <= 9)
-	if r.pos + n > u32(len(r.data)) * 8 {
+	if u64(r.pos + n) > u64(len(r.data)) * 8 {
 		return 0, ZSTD_Error.Corrupt_Data
 	}
 	i     := r.pos >> 3
@@ -30,7 +30,7 @@ forward :: proc(r: ^Forward_Bits, n: u32) -> (value: u32, err: Error) {
 // Huffman codes and FSE states are read backwards, starting just below the highest
 // set bit in the last byte. The next bit to read is at the high end of word.
 @(private)
-Reverse_Bits :: struct {
+ZSTD_Reverse_Bits :: struct {
 	data:  []u8,
 	next:  u32,
 	word:  u64,
@@ -38,7 +38,7 @@ Reverse_Bits :: struct {
 }
 
 @(private)
-reverse_bits :: proc(data: []u8) -> (r: Reverse_Bits, err: Error) {
+zstd_reverse_bits :: proc(data: []u8) -> (r: ZSTD_Reverse_Bits, err: Error) {
 	if len(data) == 0 || data[len(data) - 1] == 0 {
 		return {}, ZSTD_Error.Corrupt_Data
 	}
@@ -53,7 +53,7 @@ reverse_bits :: proc(data: []u8) -> (r: Reverse_Bits, err: Error) {
 // The last Huffman lookup may need zero padding. Only the selected code's width
 // has to fit in the actual bits left.
 @(private)
-peek :: proc(r: ^Reverse_Bits, n: u8) -> u32 {
+zstd_peek :: proc(r: ^ZSTD_Reverse_Bits, n: u8) -> u32 {
 	assert(n > 0 && n <= 32)
 	for r.count < n && r.next > 0 {
 		r.next -= 1
@@ -64,11 +64,11 @@ peek :: proc(r: ^Reverse_Bits, n: u8) -> u32 {
 }
 
 @(private)
-read_bits :: proc(r: ^Reverse_Bits, n: u8) -> (value: u32, err: Error) {
+zstd_read_bits :: proc(r: ^ZSTD_Reverse_Bits, n: u8) -> (value: u32, err: Error) {
 	if n == 0 {
 		return 0, nil
 	}
-	value = peek(r, n)
+	value = zstd_peek(r, n)
 	if r.count < n {
 		return 0, ZSTD_Error.Corrupt_Data
 	}
@@ -78,22 +78,22 @@ read_bits :: proc(r: ^Reverse_Bits, n: u8) -> (value: u32, err: Error) {
 }
 
 @(private)
-remaining :: proc(r: ^Reverse_Bits) -> u32 {
+zstd_remaining :: proc(r: ^ZSTD_Reverse_Bits) -> u32 {
 	return r.next * 8 + u32(r.count)
 }
 
 // A Finite State Entropy entry emits a symbol and selects the next state by adding
 // the next width bits to base.
 @(private)
-FSE_Entry :: struct {
+ZSTD_FSE_Entry :: struct {
 	symbol: u8,
 	width:  u8,
 	base:   u16,
 }
 
 @(private)
-FSE_Table :: struct {
-	entries: [512]FSE_Entry,
+ZSTD_FSE_Table :: struct {
+	entries: [512]ZSTD_FSE_Entry,
 	log:     u8,
 	ready:   bool,
 }
@@ -101,12 +101,12 @@ FSE_Table :: struct {
 // Normalized counts range from -1 to left. The smaller counts use one bit less
 // when that range doesn't fill a power of two.
 @(private)
-read_count :: proc(r: ^Forward_Bits, left: u32) -> (count: i16, err: Error) {
+zstd_read_count :: proc(r: ^ZSTD_Forward_Bits, left: u32) -> (count: i16, err: Error) {
 	width  := bits.log2(left + 1)
 	cutoff := (2 << width) - left - 2
-	value  := forward(r, width) or_return
+	value  := zstd_forward(r, width) or_return
 	if value >= cutoff {
-		extra := forward(r, 1) or_return
+		extra := zstd_forward(r, 1) or_return
 		if extra != 0 {
 			value += (1 << width) - cutoff
 		}
@@ -115,18 +115,18 @@ read_count :: proc(r: ^Forward_Bits, left: u32) -> (count: i16, err: Error) {
 }
 
 @(private)
-read_distribution :: proc(table: ^FSE_Table, input: ^[]u8, symbols: u32, max_log: u8) -> (err: Error) {
+zstd_read_distribution :: proc(table: ^ZSTD_FSE_Table, input: ^[]u8, symbols: u32, max_log: u8) -> (err: Error) {
 	counts: [64]i16
 	assert(symbols <= len(counts) && max_log <= 9)
-	r := Forward_Bits{data = input^}
-	log := u8(forward(&r, 4) or_return) + 5
+	r := ZSTD_Forward_Bits{data = input^}
+	log := u8(zstd_forward(&r, 4) or_return) + 5
 	if log > max_log {
 		return ZSTD_Error.Corrupt_Data
 	}
 	left := u32(1) << log
 	used, nonzero := u32(0), u32(0)
 	for left > 0 && used < symbols {
-		count := read_count(&r, left) or_return
+		count := zstd_read_count(&r, left) or_return
 		counts[used] = count
 		used += 1
 		if count != 0 {
@@ -136,7 +136,7 @@ read_distribution :: proc(table: ^FSE_Table, input: ^[]u8, symbols: u32, max_log
 		}
 		// A zero count is followed by a run of further zero counts, two bits at a time.
 		for used < symbols {
-			repeat := forward(&r, 2) or_return
+			repeat := zstd_forward(&r, 2) or_return
 			used += repeat
 			if repeat != 3 {
 				break
@@ -147,12 +147,12 @@ read_distribution :: proc(table: ^FSE_Table, input: ^[]u8, symbols: u32, max_log
 		return ZSTD_Error.Corrupt_Data
 	}
 	input^ = input^[(r.pos + 7) / 8:]
-	build_fse(table, counts[:used], log)
+	zstd_build_fse(table, counts[:used], log)
 	return nil
 }
 
 @(private)
-build_fse :: proc(table: ^FSE_Table, counts: []i16, log: u8) {
+zstd_build_fse :: proc(table: ^ZSTD_FSE_Table, counts: []i16, log: u8) {
 	assert(log >= 5 && log <= 9 && len(counts) <= 64)
 	size   := u16(1) << log
 	high   := size
@@ -194,58 +194,58 @@ build_fse :: proc(table: ^FSE_Table, counts: []i16, log: u8) {
 }
 
 @(private)
-next_state :: proc(r: ^Reverse_Bits, e: FSE_Entry) -> (state: u32, err: Error) {
-	low := read_bits(r, e.width) or_return
+zstd_next_state :: proc(r: ^ZSTD_Reverse_Bits, e: ZSTD_FSE_Entry) -> (state: u32, err: Error) {
+	low := zstd_read_bits(r, e.width) or_return
 	return u32(e.base) + low, nil
 }
 
 @(private)
-MAX_DEPTH :: 11
+ZSTD_MAX_DEPTH :: 11
 
 @(private)
-Huffman_Code :: struct {
+ZSTD_Huffman_Code :: struct {
 	symbol: u8,
 	width:  u8,
 }
 
 @(private)
-Huffman_Table :: struct {
-	codes: [1 << MAX_DEPTH]Huffman_Code,
+ZSTD_Huffman_Table :: struct {
+	codes: [1 << ZSTD_MAX_DEPTH]ZSTD_Huffman_Code,
 	depth: u8,
 }
 
 // The two interleaved FSE states take turns. Once one runs out of bits for a
 // transition, the other still has its last symbol to emit.
 @(private)
-compressed_weights :: proc(weights: ^[256]u8, data: []u8) -> (count: u32, err: Error) {
+zstd_compressed_weights :: proc(weights: ^[256]u8, data: []u8) -> (count: u32, err: Error) {
 	input := data
-	table: FSE_Table
-	read_distribution(&table, &input, MAX_DEPTH + 1, 6) or_return
-	r      := reverse_bits(input) or_return
-	first  := read_bits(&r, table.log) or_return
-	second := read_bits(&r, table.log) or_return
+	table: ZSTD_FSE_Table
+	zstd_read_distribution(&table, &input, ZSTD_MAX_DEPTH + 1, 6) or_return
+	r      := zstd_reverse_bits(input) or_return
+	first  := zstd_read_bits(&r, table.log) or_return
+	second := zstd_read_bits(&r, table.log) or_return
 	for i in 0..<254 {
 		entry := table.entries[first]
 		weights[i] = entry.symbol
-		if remaining(&r) < u32(entry.width) {
+		if zstd_remaining(&r) < u32(entry.width) {
 			weights[i + 1] = table.entries[second].symbol
 			return u32(i + 2), nil
 		}
-		state := next_state(&r, entry) or_return
+		state := zstd_next_state(&r, entry) or_return
 		first, second = second, state
 	}
 	return 0, ZSTD_Error.Corrupt_Data
 }
 
 @(private)
-read_weights :: proc(weights: ^[256]u8, input: ^[]u8) -> (count: u32, err: Error) {
-	header := read_le(input, 1) or_return
+zstd_read_weights :: proc(weights: ^[256]u8, input: ^[]u8) -> (count: u32, err: Error) {
+	header := zstd_read_le(input, 1) or_return
 	if header < 128 {
-		data := take(input, header) or_return
-		return compressed_weights(weights, data)
+		data := zstd_take(input, header) or_return
+		return zstd_compressed_weights(weights, data)
 	}
 	count = u32(header) - 127
-	data := take(input, u64(count + 1) / 2) or_return
+	data := zstd_take(input, u64(count + 1) / 2) or_return
 	for i in 0..<count {
 		weights[i] = (data[i / 2] >> (4 - 4 * (i & 1))) & 15
 	}
@@ -253,13 +253,13 @@ read_weights :: proc(weights: ^[256]u8, input: ^[]u8) -> (count: u32, err: Error
 }
 
 @(private)
-read_tree :: proc(table: ^Huffman_Table, input: ^[]u8) -> (err: Error) {
+zstd_read_tree :: proc(table: ^ZSTD_Huffman_Table, input: ^[]u8) -> (err: Error) {
 	weights: [256]u8
-	count := read_weights(&weights, input) or_return
+	count := zstd_read_weights(&weights, input) or_return
 	total := u32(0)
-	rank: [MAX_DEPTH + 1]u32
+	rank: [ZSTD_MAX_DEPTH + 1]u32
 	for w in weights[:count] {
-		if w > MAX_DEPTH {
+		if w > ZSTD_MAX_DEPTH {
 			return ZSTD_Error.Corrupt_Data
 		}
 		if w != 0 {
@@ -305,10 +305,10 @@ read_tree :: proc(table: ^Huffman_Table, input: ^[]u8) -> (err: Error) {
 }
 
 @(private)
-huffman_stream :: proc(table: ^Huffman_Table, dst, src: []u8) -> (err: Error) {
-	r := reverse_bits(src) or_return
+zstd_huffman_stream :: proc(table: ^ZSTD_Huffman_Table, dst, src: []u8) -> (err: Error) {
+	r := zstd_reverse_bits(src) or_return
 	for &b in dst {
-		code := table.codes[peek(&r, table.depth)]
+		code := table.codes[zstd_peek(&r, table.depth)]
 		if code.width > r.count {
 			return ZSTD_Error.Corrupt_Data
 		}
@@ -316,19 +316,19 @@ huffman_stream :: proc(table: ^Huffman_Table, dst, src: []u8) -> (err: Error) {
 		r.word <<= code.width
 		r.count -= code.width
 	}
-	if remaining(&r) != 0 {
+	if zstd_remaining(&r) != 0 {
 		return ZSTD_Error.Corrupt_Data
 	}
 	return nil
 }
 
 @(private)
-huffman_literals :: proc(table: ^Huffman_Table, dst, src: []u8, four: bool) -> (err: Error) {
+zstd_huffman_literals :: proc(table: ^ZSTD_Huffman_Table, dst, src: []u8, four: bool) -> (err: Error) {
 	if table.depth == 0 {
 		return ZSTD_Error.Corrupt_Data
 	}
 	if !four {
-		return huffman_stream(table, dst, src)
+		return zstd_huffman_stream(table, dst, src)
 	}
 	if len(dst) < 6 || len(src) < 10 {
 		return ZSTD_Error.Corrupt_Data
@@ -339,9 +339,9 @@ huffman_literals :: proc(table: ^Huffman_Table, dst, src: []u8, four: bool) -> (
 	part := (u32(len(dst)) + 3) / 4
 	assert(3 * part <= u32(len(dst)))
 	for i in u32(0)..<3 {
-		size := read_le(&jump, 2) or_return
-		stream := take(&data, size) or_return
-		huffman_stream(table, dst[i * part:][:part], stream) or_return
+		size := zstd_read_le(&jump, 2) or_return
+		stream := zstd_take(&data, size) or_return
+		zstd_huffman_stream(table, dst[i * part:][:part], stream) or_return
 	}
-	return huffman_stream(table, dst[3 * part:], data)
+	return zstd_huffman_stream(table, dst[3 * part:], data)
 }

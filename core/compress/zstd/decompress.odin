@@ -6,7 +6,14 @@ import "core:hash/xxhash"
 import "core:slice"
 
 // Decompresses Zstandard frames into a slice or a dynamic array
-decompress :: proc{decompress_to_slice, decompress_from_bytes, decompress_from_context}
+decompress :: proc{
+	decompress_to_slice,
+	decompress_from_bytes,
+	decompress_from_context,
+	decompress_to_slice_with_dictionary,
+	decompress_from_bytes_with_dictionary,
+	decompress_from_context_with_dictionary,
+}
 
 /*
 Decompresses Zstandard frames into a slice
@@ -16,18 +23,32 @@ Uses up to `BLOCK_SIZE_MAX` bytes on the stack for literals and doesn't allocate
 Inputs:
 - output: The buffer to decompress into, shortened by `options.max_output_size` if set
 - input: One or more complete frames
-- options: Caps the output size and reports progress (default: {})
+- options: Caps output and frame window size and reports progress (default: {})
 
 Returns:
 - written: The number of bytes decoded in complete blocks
 - err: `.Incompatible_Options` if an option is negative, `.Output_Too_Short`, `.Size_Mismatch`,
-  `.Stream_Too_Short`, a `ZSTD_Error` for corrupt data or a dictionary, `.Canceled`, or `nil`
+  `.Stream_Too_Short`, `.Memory_Limit_Exceeded`, a `ZSTD_Error` for corrupt data or a dictionary, `.Canceled`, or `nil`
 */
 decompress_to_slice :: proc(output, input: []u8, options: compress.Options = {}) -> (written: int, err: Error) {
+	return decompress_to_slice_with_dictionary(output, input, options, nil)
+}
+
+/*
+Decompresses Zstandard frames into a slice using a dictionary
+
+Inputs:
+- As for `decompress_to_slice`
+- dictionary: Raw content or a formatted Zstandard dictionary
+
+Returns:
+- As for `decompress_to_slice`, or a dictionary error if the supplied dictionary is invalid or mismatched
+*/
+decompress_to_slice_with_dictionary :: proc(output, input: []u8, options: compress.Options = {}, dictionary: []u8) -> (written: int, err: Error) {
 	input := input
 	z     := compress.init_context_from_slice(&input)
 	r: Reader
-	decoder_init(&r, &z, -1, options, context.allocator, false) or_return
+	zstd_decoder_init(&r, &z, -1, options, dictionary, context.allocator, false) or_return
 	literals: [BLOCK_SIZE_MAX]u8 = ---
 	r.literals = literals[:]
 	r.window   = output
@@ -35,7 +56,7 @@ decompress_to_slice :: proc(output, input: []u8, options: compress.Options = {})
 	if options.max_output_size > 0 {
 		r.limit = min(r.limit, i64(options.max_output_size))
 	}
-	err = decode(&r, true)
+	err = zstd_decode(&r, true)
 	return r.written, err
 }
 
@@ -55,9 +76,25 @@ Returns:
 - err: As `decompress_from_context`, also `.Invalid_Magic` or `.Stream_Too_Short` for trailing data
 */
 decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, options: compress.Options = {}, allocator := context.allocator) -> (err: Error) {
+	return decompress_from_bytes_with_dictionary(output, input, expected_output_size, options, nil, allocator)
+}
+
+/*
+Decompresses Zstandard frames from a byte slice into a dynamic array using a dictionary
+
+*Allocates Using Provided Allocator*
+
+Inputs:
+- As for `decompress_from_bytes`
+- dictionary: Raw content or a formatted Zstandard dictionary
+
+Returns:
+- As for `decompress_from_bytes`, or a dictionary error if the supplied dictionary is invalid or mismatched
+*/
+decompress_from_bytes_with_dictionary :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, options: compress.Options = {}, dictionary: []u8, allocator := context.allocator) -> (err: Error) {
 	input := input
 	z     := compress.init_context_from_slice(&input, output=output)
-	return decode_to_dynamic(&z, expected_output_size, options, allocator, true)
+	return zstd_decode_to_dynamic(&z, expected_output_size, options, dictionary, allocator, true)
 }
 
 /*
@@ -82,29 +119,46 @@ Returns:
   the input stream's error, `.Canceled`, an allocation error, or `nil`
 */
 decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, options: compress.Options = {}, allocator := context.allocator) -> (err: Error) {
-	return decode_to_dynamic(z, expected_output_size, options, allocator, false)
+	return decompress_from_context_with_dictionary(z, expected_output_size, options, nil, allocator)
+}
+
+/*
+Decompresses Zstandard frames from a `compress.Context` into its `output` array using a dictionary
+
+*Allocates Using Provided Allocator*
+
+Inputs:
+- As for `decompress_from_context`
+- dictionary: Raw content or a formatted Zstandard dictionary
+
+Returns:
+- As for `decompress_from_context`, or a dictionary error if the supplied dictionary is invalid or mismatched
+*/
+decompress_from_context_with_dictionary :: proc(z: ^compress.Context, expected_output_size := -1, options: compress.Options = {}, dictionary: []u8, allocator := context.allocator) -> (err: Error) {
+	return zstd_decode_to_dynamic(z, expected_output_size, options, dictionary, allocator, false)
 }
 
 @(private)
-decode_to_dynamic :: proc(z: ^compress.Context, expected_output_size: int, options: compress.Options, allocator: runtime.Allocator, whole: bool) -> (err: Error) {
+zstd_decode_to_dynamic :: proc(z: ^compress.Context, expected_output_size: int, options: compress.Options, dictionary: []u8, allocator: runtime.Allocator, whole: bool) -> (err: Error) {
 	if z == nil || z.output == nil {
 		return General_Error.Incompatible_Options
 	}
 	context.allocator = allocator
 	r: Reader
-	decoder_init(&r, z, expected_output_size, options, allocator, false) or_return
+	zstd_decoder_init(&r, z, expected_output_size, options, dictionary, allocator, false) or_return
 	defer reader_destroy(&r)
 	clear(z.output)
 	defer non_zero_resize(z.output, r.written)
-	return decode(&r, whole)
+	return zstd_decode(&r, whole)
 }
 
 @(private)
-decoder_init :: proc(r: ^Reader, z: ^compress.Context, expected_output_size: int, options: compress.Options, allocator: runtime.Allocator, streaming: bool) -> (err: Error) {
+zstd_decoder_init :: proc(r: ^Reader, z: ^compress.Context, expected_output_size: int, options: compress.Options, dictionary: []u8, allocator: runtime.Allocator, streaming: bool) -> (err: Error) {
 	r^ = {}
 	if z == nil || options.max_output_size < 0 || options.max_memory < 0 || options.chunk_size < 0 || options.progress_interval < 0 {
 		return General_Error.Incompatible_Options
 	}
+	zstd_parse_dictionary(&r.dictionary, dictionary) or_return
 	r.z                 = z
 	r.options           = options
 	r.allocator         = allocator
@@ -131,14 +185,14 @@ decoder_init :: proc(r: ^Reader, z: ^compress.Context, expected_output_size: int
 }
 
 @(private)
-decode :: proc(r: ^Reader, whole: bool) -> (err: Error) {
-	interval := i64(compress.progress_interval(r.options))
-	last     := i64(0)
+zstd_decode :: proc(r: ^Reader, whole: bool) -> (err: Error) {
+	interval       := i64(compress.progress_interval(r.options))
+	last, reported := i64(0), i64(0)
 	for !r.done {
-		next_block(r) or_return
+		zstd_next_block(r) or_return
 		if r.options.progress != nil && r.total - last >= interval {
 			compress.report_progress(r.options, r.consumed, r.total, r.total_in, r.expected) or_return
-			last = r.total
+			last, reported = r.total, r.consumed
 		}
 	}
 	// Only a context can hand a caller the bytes following the last frame.
@@ -148,15 +202,18 @@ decode :: proc(r: ^Reader, whole: bool) -> (err: Error) {
 		}
 		return ZSTD_Error.Invalid_Magic
 	}
+	if reported < r.consumed {
+		return compress.report_progress(r.options, r.consumed, r.total, r.total_in, r.expected)
+	}
 	return nil
 }
 
 // Read a little-endian frame field. Block bitstreams are read separately, from bounded slices.
 @(private)
-read_field :: proc(r: ^Reader, width: int) -> (value: u64, err: Error) {
+zstd_read_field :: proc(r: ^Reader, width: int) -> (value: u64, err: Error) {
 	buf: [8]u8
 	if read_err := compress.read_slice(r.z, buf[:width]); read_err != nil {
-		return 0, input_error(read_err)
+		return 0, zstd_input_error(read_err)
 	}
 	r.consumed += i64(width)
 	for b, i in buf[:width] {
@@ -166,9 +223,9 @@ read_field :: proc(r: ^Reader, width: int) -> (value: u64, err: Error) {
 }
 
 @(private)
-next_frame :: proc(r: ^Reader) -> (err: Error) {
+zstd_next_frame :: proc(r: ^Reader) -> (err: Error) {
 	magic, peek_err := compress.peek_data(r.z, u32le)
-	if peek_err != nil && !input_ended(peek_err) {
+	if peek_err != nil && !zstd_input_ended(peek_err) {
 		return peek_err
 	}
 	skip := u32(magic) >= SKIPPABLE_MAGIC_MIN && u32(magic) <= SKIPPABLE_MAGIC_MAX
@@ -188,29 +245,30 @@ next_frame :: proc(r: ^Reader) -> (err: Error) {
 	r.z.window = r.z.window[4:]
 	r.consumed += 4
 	if skip {
-		size := read_field(r, 4) or_return
+		size := zstd_read_field(r, 4) or_return
 		if skip_err := compress.skip(r.z, i64(size)); skip_err != nil {
-			return input_error(skip_err)
+			return zstd_input_error(skip_err)
 		}
 		r.consumed += i64(size)
 		return nil
 	}
 
-	return frame_header(r)
+	return zstd_frame_header(r)
 }
 
 @(private)
-frame_header :: proc(r: ^Reader) -> (err: Error) {
+zstd_frame_header :: proc(r: ^Reader) -> (err: Error) {
 	f := &r.frame
-	f.start    = r.total
-	f.end      = -1
-	f.offsets  = {1, 4, 8}
+	f.start      = r.total
+	f.end        = -1
+	f.offsets    = r.dictionary.offsets
+	f.dictionary = r.dictionary.content
 	// Invalidate the previous tables without clearing thousands of entries on
 	// every frame. They can only be reused after they have been rebuilt.
 	f.huffman.depth = 0
 	f.ll.ready, f.of.ready, f.ml.ready = false, false, false
 
-	desc := read_field(r, 1) or_return
+	desc := zstd_read_field(r, 1) or_return
 	if desc & 8 != 0 {
 		return ZSTD_Error.Reserved_Bit_Set
 	}
@@ -220,19 +278,28 @@ frame_header :: proc(r: ^Reader) -> (err: Error) {
 	}
 	single := desc & 32 != 0
 	if !single {
-		window := read_field(r, 1) or_return
+		window := zstd_read_field(r, 1) or_return
 		base   := u64(1) << (10 + (window >> 3))
 		f.window_size = base + (base >> 3) * (window & 7)
 	}
 	dict_width := [4]int{0, 1, 2, 4}
-	id         := read_field(r, dict_width[desc & 3]) or_return
-	if id != 0 {
+	id         := zstd_read_field(r, dict_width[desc & 3]) or_return
+	if id != 0 && len(f.dictionary) == 0 {
 		return ZSTD_Error.Dictionary_Required
+	}
+	if id != 0 && u32(id) != r.dictionary.id {
+		return ZSTD_Error.Dictionary_Mismatch
+	}
+	if r.dictionary.id != 0 {
+		f.huffman = r.dictionary.huffman
+		f.ll      = r.dictionary.ll
+		f.of      = r.dictionary.of
+		f.ml      = r.dictionary.ml
 	}
 	// A single segment always carries a content size and uses it as the window size.
 	if single || desc >> 6 != 0 {
 		width := 1 << (desc >> 6)
-		size  := read_field(r, width) or_return
+		size  := zstd_read_field(r, width) or_return
 		if width == 2 {
 			size += 256
 		}
@@ -244,6 +311,11 @@ frame_header :: proc(r: ^Reader) -> (err: Error) {
 			f.window_size = size
 		}
 	}
+	// Check a requested window limit before decoding the first block.
+	// Allocations always obey memory_limit, even without an explicit cap.
+	if r.options.max_memory > 0 && f.window_size > u64(r.options.max_memory) {
+		return General_Error.Memory_Limit_Exceeded
+	}
 	f.block_max = int(min(f.window_size, BLOCK_SIZE_MAX))
 	r.in_frame = true
 	return nil
@@ -252,7 +324,7 @@ frame_header :: proc(r: ^Reader) -> (err: Error) {
 // A compressed block's bitstreams run backwards. Borrow the input window when possible,
 // otherwise gather just this block, even for a stream whose size is unknown.
 @(private)
-block_input :: proc(r: ^Reader, size: int) -> (data: []u8, err: Error) {
+zstd_block_input :: proc(r: ^Reader, size: int) -> (data: []u8, err: Error) {
 	if len(r.z.window) >= size {
 		data       = r.z.window[:size]
 		r.z.window = r.z.window[size:]
@@ -266,7 +338,7 @@ block_input :: proc(r: ^Reader, size: int) -> (data: []u8, err: Error) {
 		non_zero_resize(&r.scratch, size) or_return
 		data = r.scratch[:]
 		if read_err := compress.read_slice(r.z, data); read_err != nil {
-			return nil, input_error(read_err)
+			return nil, zstd_input_error(read_err)
 		}
 	}
 	r.consumed += i64(size)
@@ -276,7 +348,7 @@ block_input :: proc(r: ^Reader, size: int) -> (data: []u8, err: Error) {
 // Reserve only after reading a block header. A declared size alone mustn't force a large
 // allocation, and an existing output array may already have enough space.
 @(private)
-grow_output :: proc(r: ^Reader, need: int) -> (err: Error) {
+zstd_grow_output :: proc(r: ^Reader, need: int) -> (err: Error) {
 	output := r.z.output
 	if need > cap(output) {
 		// Grow across frame boundaries to avoid a resize for every small frame.
@@ -299,16 +371,16 @@ grow_output :: proc(r: ^Reader, need: int) -> (err: Error) {
 // All output paths decode one block at a time. Only complete blocks become visible, even
 // when a later checksum, size check or input read fails.
 @(private)
-next_block :: proc(r: ^Reader) -> (err: Error) {
+zstd_next_block :: proc(r: ^Reader) -> (err: Error) {
 	if !r.in_frame {
-		next_frame(r) or_return
+		zstd_next_frame(r) or_return
 		if !r.in_frame {
 			return nil
 		}
 	}
 
 	f      := &r.frame
-	header := read_field(r, 3) or_return
+	header := zstd_read_field(r, 3) or_return
 	kind   := (header >> 1) & 3
 	size   := int(header >> 3)
 	if kind == 3 {
@@ -327,33 +399,33 @@ next_block :: proc(r: ^Reader) -> (err: Error) {
 	need := size
 	data, literals: []u8
 	if kind == 2 {
-		data     = block_input(r, size) or_return
-		literals = read_literals(r, &data) or_return
+		data     = zstd_block_input(r, size) or_return
+		literals = zstd_read_literals(r, &data) or_return
 		need     = int(min(room, i64(f.block_max)))
 	}
 
 	// Never expose bytes from an earlier frame to a match, even if still in the window.
 	keep := int(min(u64(r.total - f.start), f.window_size))
 	if r.streaming {
-		stream_room(r, keep, need, room) or_return
+		zstd_stream_room(r, keep, need, room) or_return
 	} else if r.z.output != nil {
-		grow_output(r, r.written + need) or_return
+		zstd_grow_output(r, r.written + need) or_return
 	}
 	start := r.written
 	dst   := r.window[start:][:need]
 	switch kind {
 	case 0: // Raw
 		if read_err := compress.read_slice(r.z, dst); read_err != nil {
-			return input_error(read_err)
+			return zstd_input_error(read_err)
 		}
 		r.consumed += i64(size)
 	case 1: // Run-length encoded
-		value := read_field(r, 1) or_return
+		value := zstd_read_field(r, 1) or_return
 		slice.fill(dst, u8(value))
 	case 2: // Literals and sequences
 		f.dst = r.window[start - keep:start + need]
 		f.pos = keep
-		if block_err := decode_sequences(f, literals, data); block_err != nil {
+		if block_err := zstd_decode_sequences(f, literals, data); block_err != nil {
 			if block_err == General_Error.Output_Too_Short {
 				if i64(need) == room {
 					return overflow
@@ -376,7 +448,7 @@ next_block :: proc(r: ^Reader) -> (err: Error) {
 			return General_Error.Size_Mismatch
 		}
 		if f.checksum {
-			sum := read_field(r, 4) or_return
+			sum := zstd_read_field(r, 4) or_return
 			if u32(xxhash.XXH64_digest(&r.digest)) != u32(sum) {
 				return ZSTD_Error.Content_Checksum_Failed
 			}
