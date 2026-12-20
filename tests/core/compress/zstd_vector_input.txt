@@ -1,0 +1,12 @@
+record 2964	Mérida	shop 2	unit price 1.47	quantity 0
+record 2965	Málaga	shop 2	unit price 2.47	quantity 35
+record 2966	Maracay	shop 2	unit price 3.47	quantity 17
+record 2967	México	shop 2	unit price 4.47	quantity 52
+record 2968	東京	shop 2	unit price 5.47	quantity 34
+record 2969	Caracas	shop 2	unit price 6.47	quantity 16
+record 2970	Mérida	shop 2	unit price 7.47	quantity 51
+record 2971	Málaga	shop 2	unit price 8.47	quantity 33
+record 2972	Maracay	shop 2	unit price 9.47	quantity 15
+record 2973	México	shop 2	unit price 10.47	quantity 50
+record 2974	東京	shop 2	unit price 11.47	quantity 32
+record 2975	Caracas	shop 2	unit price 12.47	quantity 14

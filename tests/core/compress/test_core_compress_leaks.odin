@@ -275,6 +275,24 @@ test_leak_reader_init_bad_input :: proc(t: ^testing.T) {
 }
 
 @(test)
+zstd_encoder_allocation_errors :: proc(t: ^testing.T) {
+	leak_oom_sweep(t, "zstd compress", proc(allocator: runtime.Allocator) -> compress.Error {
+		packed: [dynamic]u8
+		defer delete(packed)
+		return zstd.compress(&packed, ZSTD_SAMPLE, dictionary = ZSTD_TRAINED, allocator = allocator)
+	})
+	leak_oom_sweep(t, "zstd writer", proc(allocator: runtime.Allocator) -> compress.Error {
+		buf: bytes.Buffer
+		defer bytes.buffer_destroy(&buf)
+		w: zstd.Writer
+		defer zstd.writer_destroy(&w)
+		zstd.writer_init(&w, bytes.buffer_to_stream(&buf), dictionary = ZSTD_TRAINED, allocator = allocator) or_return
+		zstd.writer_write(&w, ZSTD_SAMPLE) or_return
+		return zstd.writer_finish(&w)
+	})
+}
+
+@(test)
 zstd_allocation_errors :: proc(t: ^testing.T) {
 	// A small read buffer makes the decoder gather compressed blocks across refills.
 	leak_oom_sweep(t, "zstd context", proc(allocator: runtime.Allocator) -> compress.Error {

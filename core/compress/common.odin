@@ -7,7 +7,7 @@ Types and input handling shared by the compression packages below `core:compress
 - `which` detects a stream's format from its first bytes
 
 The codecs are their own packages: `deflate` (with gzip and zlib), `bzip2`, `lz4`, `lzma` (with
-lzip), `xz`, `zstd` (decompression only), `ppmd`, `pkzip-legacy`, `shoco` and `filters`.
+lzip), `xz`, `zstd`, `ppmd`, `pkzip-legacy`, `shoco` and `filters`.
 */
 package compress
 
@@ -309,12 +309,15 @@ ZSTD_Error :: enum {
 	None = 0,
 	Invalid_Magic,
 	Reserved_Bit_Set,
-	Dictionary_Required,  // External dictionaries aren't supported
+	Dictionary_Required,
 	Invalid_Block_Type,
 	Block_Too_Large,
 	Corrupt_Data,
 	Invalid_Offset,
 	Content_Checksum_Failed,
+	Invalid_Dictionary,
+	Dictionary_Mismatch,
+	Input_Too_Large,
 }
 
 // zlib's errors
