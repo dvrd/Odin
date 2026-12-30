@@ -239,6 +239,9 @@ resolver_snapshot_prepare_system :: proc(
 ) {
 	resolv_path := options.resolv_conf_path
 	hosts_path := options.hosts_file_path
+	if resolv_path == "" || hosts_path == "" {
+		init_dns_configuration()
+	}
 	if resolv_path == "" {
 		resolv_path = dns_configuration.resolv_conf
 	}

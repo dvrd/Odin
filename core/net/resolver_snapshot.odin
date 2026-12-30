@@ -28,8 +28,9 @@ Resolver_Snapshot_Options :: struct {
 	// Nil selects system files. Nonnil-empty is rejected before allocation/I/O.
 	// Nonempty explicit endpoints bypass BOTH system files, including hosts.
 	name_servers:                      []Endpoint,
-	// Empty paths use the existing Unix dns_configuration paths. No globals are
-	// changed. These strings are borrowed only through synchronous preparation.
+	// Empty paths use the Unix dns_configuration paths, which are initialized
+	// once if nothing else has. These strings are borrowed only through
+	// synchronous preparation.
 	resolv_conf_path, hosts_file_path: string,
 	limits:                            Resolver_Snapshot_Limits,
 }
